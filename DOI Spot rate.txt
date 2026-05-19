@@ -1,0 +1,49 @@
+1- Need to remove logic related to variables lw_intr_cng_vend and gc_mail_id from Function Module - Z_SCM_VENDOR_SAVE_REASSIGN.
+2- Pass lw_vttk-tdlnr in LFA1 table as LIFNR and get ADRNR. Pass LFA1-ADRNR in ADR6 table as ADDRNUMBER and get SMTP_ADDR. Loop all values of ADR6-SMTP_ADDR into lt_mail_id internal table.
+3- Pass sy-uname in USR21 table as BNAME and get PERSNUMBER and ADDRNUMBER. Pass USR21-PERSNUMBER and USR21-ADDRNUMBER in ADR6 table as PERSNUMBER and ADDRNUMBER respectively and get SMTP_ADDR. Append value of ADR6-SMTP_ADDR in lt_mail_id internal table. 
+3- Pass input I_LIFNR in ZLOG_EXEC_VAR table as LIFNR along with NAME = ZSCM_SPOT_VEND_REASSIGN and ACTIVE = X and check if entry exists. Pass FM input I_RES_CODE in REMARKS field along with NAME = ZSCM_SPOT_VEND_LIST and ACTIVE = X and check if entry exists. If entry exists in ZLOG_EXEC_VAR table for both NAME = ZSCM_SPOT_VEND_LIST and ZSCM_SPOT_VEND_REASSIGN then set lv_flag = X. If lv_flag =X then need to skip Function Module call - Z_SCE_SHIP_FREIGHT_CAL_QWIK and Z_SCE_SEND_MAIL. 
+4- If entry does not exists in ZLOG_EXEC_VAR table (that is lv_flag = blank) then logic to work as it is and no FM call to be skipped. 
+5- Create a new Function module named as - ZSCM_REASSIGN_MAIL_SEND where input will be I_SHIPNO (type = TKNUM), IT_MAILID (Type = ZEHS_EMAIL_RECIPIENTS_TT), IM_TDLNR (Type = TDLNR) and IM_SIGNI (Type = SIGNI).  
+6- Pass input values in Function module - ZSCM_REASSIGN_MAIL_SEND as below:
+I_SHIPNO = I_SHIPNO
+IT_MAILID = lt_mail_id
+IM_TDLNR = lw_vttk-tdlnr
+IM_TDLNR1 = I_LIFNR
+IM_SIGNI = lw_vttk-signi
+
+7- Below logic to be written in Function module - ZSCM_REASSIGN_MAIL_SEND: 
+7a- Pass input I_SHIPNO in VTTK table as TKNUM and get ROUTE and DPLBG. IF  lw_vttk-dplbg < sy-datum then assign lw_lr_dt-lr_dt = sy-datum ELSE lw_lr_dt-lr_dt = lw_vttk-dplbg.
+7b- CONCATENATE: 'Shipment Shifted to Alternate Vendor 'I_LIFNR' Due to Non-Placement' into lw_subject
+7c- Hardcode lt_email_content as per below: 
+Dear Associates,
+Please note that the shipment details mentioned below have been shifted to an alternate vendor due to non-placement of vehicle within the required timeline.
+Applicable penalty, as per agreed terms and conditions, will be recovered from your freight bills towards non placement (TF)
+Shipment No: I_SHIPNO
+Date : sy-datum
+Placement date : lw_lr_dt-lr_dt
+Changed on : sy-datum
+7d- Call method as per below: 
+  CALL METHOD zcl_15cacb_utility=>send_mail
+    EXPORTING
+      im_subject       = lw_subject
+      im_sender        = sy-uname
+      it_recipients    = lt_mail_id
+      it_email_content = lt_email_content
+      im_content_type  = 'HTM'
+      it_attachments   = lt_attachments
+    IMPORTING
+      ex_status        = lw_status.
+
+  IF lw_status EQ abap_true.
+    lw_return-type = lc_s.
+    lw_return-message = 'Mail sent successfully'(008).
+    APPEND lw_return TO et_return.
+    CLEAR lw_return.
+  ELSE.
+    lw_return-type = lc_e.
+    lw_return-message = 'Mail sent unsuccessfully'(009).
+    APPEND lw_return TO et_return.
+    CLEAR lw_return.
+  ENDIF.
+
+8- If lv_flag = X, Call Function Module = ZSCM_REASSIGN_MAIL_SEND as per input parameters mentioned in point 6 before BAPI_SHIPMENT_CHANGE FM call. 

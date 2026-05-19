@@ -1,0 +1,207 @@
+FUNCTION zscm_reassign_mail_send.
+*"----------------------------------------------------------------------
+*"*"Local Interface:
+*"  IMPORTING
+*"     VALUE(I_SHIPNO)  TYPE  TKNUM
+*"     VALUE(IT_MAILID) TYPE  ZEHS_EMAIL_RECIPIENTS_TT
+*"     VALUE(IM_TDLNR)  TYPE  TDLNR
+*"     VALUE(IM_TDLNR1) TYPE  TDLNR
+*"     VALUE(IM_SIGNI)  TYPE  SIGNI
+*"  EXPORTING
+*"     VALUE(ET_RETURN) TYPE  BAPIRET2_T
+*"----------------------------------------------------------------------
+*  >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+*  NEW FUNCTION MODULE - ZSCM_REASSIGN_MAIL_SEND (DOI Spot Rate - May 2026)
+*  Purpose : Send email notification when a shipment is shifted to an
+*            alternate vendor due to non-placement (spot vendor scenario).
+*  Called from: Z_SCM_VENDOR_SAVE_REASSIGN when lv_flag = 'X'
+*
+*  Parameters:
+*    I_SHIPNO  - Shipment number (TKNUM)
+*    IT_MAILID - Recipient email list (ZEHS_EMAIL_RECIPIENTS_TT)
+*                Built from: old vendor LFA1->ADR6 + current user USR21->ADR6
+*    IM_TDLNR  - Old vendor (lw_vttk-tdlnr before reassignment)
+*    IM_TDLNR1 - New vendor (I_LIFNR - vendor being assigned)
+*    IM_SIGNI  - Truck/vehicle number from shipment
+*
+*  Logic:
+*    7a. Read VTTK for ROUTE and DPLBG (planned loading date)
+*        Determine placement date: if DPLBG < sy-datum -> use sy-datum
+*                                  else                 -> use DPLBG
+*    7b. Build email subject with new vendor (IM_TDLNR1)
+*    7c. Build HTML email body with shipment details
+*    7d. Call zcl_15cacb_utility=>send_mail method
+*  >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+
+*----------------------------------------------------------------------
+* LOCAL TYPE DEFINITIONS
+*----------------------------------------------------------------------
+
+  TYPES: BEGIN OF lty_vttk_local,
+           route TYPE vttk-route,
+           dplbg TYPE vttk-dplbg,
+         END OF lty_vttk_local.
+
+  TYPES: BEGIN OF lty_lr_dt,
+           lr_dt TYPE dats,
+         END OF lty_lr_dt.
+
+*----------------------------------------------------------------------
+* DATA DECLARATIONS
+*----------------------------------------------------------------------
+
+  DATA: lw_vttk_local    TYPE lty_vttk_local,
+        lw_lr_dt         TYPE lty_lr_dt,
+        lw_subject       TYPE string,
+        lt_email_content TYPE soli_tab,
+        lw_email_content TYPE soli,
+        lt_attachments   TYPE TABLE OF wwwdatatab,
+        lw_status        TYPE abap_bool,
+        lw_return        TYPE bapiret2.
+
+  CONSTANTS: lc_s TYPE msgty VALUE 'S',
+             lc_e TYPE msgty VALUE 'E'.
+
+*----------------------------------------------------------------------
+* 7a: Get shipment route and planned loading date (DPLBG) from VTTK
+*     Determine effective placement date for email body
+*----------------------------------------------------------------------
+
+  CLEAR: lw_vttk_local, lw_lr_dt.
+  SELECT SINGLE route
+                dplbg
+    FROM vttk
+    INTO (lw_vttk_local-route, lw_vttk_local-dplbg)
+    WHERE tknum = i_shipno.
+
+  " If DPLBG is in the past (or initial), use today's date as placement date
+  IF lw_vttk_local-dplbg < sy-datum.
+    lw_lr_dt-lr_dt = sy-datum.
+  ELSE.
+    lw_lr_dt-lr_dt = lw_vttk_local-dplbg.
+  ENDIF.
+
+*----------------------------------------------------------------------
+* 7b: Build email subject line
+*----------------------------------------------------------------------
+
+  CONCATENATE 'Shipment Shifted to Alternate Vendor '
+              im_tdlnr1
+              ' Due to Non-Placement'
+  INTO lw_subject.
+
+*----------------------------------------------------------------------
+* 7c: Build HTML email body content (hardcoded as per requirement)
+*----------------------------------------------------------------------
+
+  CLEAR lt_email_content[].
+
+  lw_email_content-line = '<html>'.
+  APPEND lw_email_content TO lt_email_content.
+  CLEAR lw_email_content.
+
+  lw_email_content-line = '<body>'.
+  APPEND lw_email_content TO lt_email_content.
+  CLEAR lw_email_content.
+
+  lw_email_content-line = '<p>Dear Associates,</p>'.
+  APPEND lw_email_content TO lt_email_content.
+  CLEAR lw_email_content.
+
+  lw_email_content-line = '<p>Please note that the shipment details mentioned below'.
+  APPEND lw_email_content TO lt_email_content.
+  CLEAR lw_email_content.
+
+  lw_email_content-line = 'have been shifted to an alternate vendor due to non-placement'.
+  APPEND lw_email_content TO lt_email_content.
+  CLEAR lw_email_content.
+
+  lw_email_content-line = 'of vehicle within the required timeline.</p>'.
+  APPEND lw_email_content TO lt_email_content.
+  CLEAR lw_email_content.
+
+  lw_email_content-line = '<p>Applicable penalty, as per agreed terms and conditions,'.
+  APPEND lw_email_content TO lt_email_content.
+  CLEAR lw_email_content.
+
+  lw_email_content-line = 'will be recovered from your freight bills towards non placement (TF)</p>'.
+  APPEND lw_email_content TO lt_email_content.
+  CLEAR lw_email_content.
+
+  lw_email_content-line = '<table border="1" cellpadding="5">'.
+  APPEND lw_email_content TO lt_email_content.
+  CLEAR lw_email_content.
+
+  " Shipment No row
+  CONCATENATE '<tr><td><b>Shipment No</b></td><td>'
+              i_shipno
+              '</td></tr>'
+  INTO lw_email_content-line.
+  APPEND lw_email_content TO lt_email_content.
+  CLEAR lw_email_content.
+
+  " Date row (current date)
+  CONCATENATE '<tr><td><b>Date</b></td><td>'
+              sy-datum
+              '</td></tr>'
+  INTO lw_email_content-line.
+  APPEND lw_email_content TO lt_email_content.
+  CLEAR lw_email_content.
+
+  " Placement date row
+  CONCATENATE '<tr><td><b>Placement date</b></td><td>'
+              lw_lr_dt-lr_dt
+              '</td></tr>'
+  INTO lw_email_content-line.
+  APPEND lw_email_content TO lt_email_content.
+  CLEAR lw_email_content.
+
+  " Changed on row (current date)
+  CONCATENATE '<tr><td><b>Changed on</b></td><td>'
+              sy-datum
+              '</td></tr>'
+  INTO lw_email_content-line.
+  APPEND lw_email_content TO lt_email_content.
+  CLEAR lw_email_content.
+
+  lw_email_content-line = '</table>'.
+  APPEND lw_email_content TO lt_email_content.
+  CLEAR lw_email_content.
+
+  lw_email_content-line = '</body>'.
+  APPEND lw_email_content TO lt_email_content.
+  CLEAR lw_email_content.
+
+  lw_email_content-line = '</html>'.
+  APPEND lw_email_content TO lt_email_content.
+  CLEAR lw_email_content.
+
+*----------------------------------------------------------------------
+* 7d: Send email via utility class
+*----------------------------------------------------------------------
+
+  CLEAR lw_status.
+  CALL METHOD zcl_15cacb_utility=>send_mail
+    EXPORTING
+      im_subject       = lw_subject
+      im_sender        = sy-uname
+      it_recipients    = it_mailid
+      it_email_content = lt_email_content
+      im_content_type  = 'HTM'
+      it_attachments   = lt_attachments
+    IMPORTING
+      ex_status        = lw_status.
+
+  IF lw_status EQ abap_true.
+    lw_return-type    = lc_s.
+    lw_return-message = 'Mail sent successfully'(008).
+    APPEND lw_return TO et_return.
+    CLEAR lw_return.
+  ELSE.
+    lw_return-type    = lc_e.
+    lw_return-message = 'Mail sent unsuccessfully'(009).
+    APPEND lw_return TO et_return.
+    CLEAR lw_return.
+  ENDIF.
+
+ENDFUNCTION.

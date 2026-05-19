@@ -1,0 +1,1068 @@
+FUNCTION z_scm_vendor_save_reassign.
+*"----------------------------------------------------------------------
+*"*"Local Interface:
+*"  IMPORTING
+*"     VALUE(I_SHIPNO) TYPE  TKNUM OPTIONAL
+*"     VALUE(I_LIFNR) TYPE  TDLNR OPTIONAL
+*"     VALUE(I_AREA) TYPE  YAREA OPTIONAL
+*"     VALUE(I_REPORT_NO) TYPE  YREPORT_NO OPTIONAL
+*"     VALUE(I_RES_CODE) TYPE  ZVEND_RES_CODE OPTIONAL
+*"     VALUE(I_TRUCK_FAIL_IND) TYPE  FLAG OPTIONAL
+*"  EXPORTING
+*"     VALUE(ET_RETURN) TYPE  BAPIRET2_T
+*"----------------------------------------------------------------------
+
+*  >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+*  CURSOR CHANGE LOG (DOI SPOT RATE - May 2026):
+*    REQ 1: Removed lw_intr_cng_vend and gc_mail_id logic
+*           - Removed TYPE: lty_vttk_cond (no longer needed)
+*           - Removed DATA: lw_intr_cng_vend, lw_vttk_cond
+*           - Removed CONSTANT: gc_mail_id
+*           - Removed LOOP building lt_mail_id from gc_mail_id entries
+*           - Removed SELECT SINGLE VTTK for lw_vttk_cond
+*           - Removed intra-company vendor change check block entirely
+*    REQ 2: Build mail list from old vendor address (LFA1 -> ADR6)
+*           - Pass lw_vttk-tdlnr as LIFNR into LFA1 to get ADRNR
+*           - Pass LFA1-ADRNR as ADDRNUMBER into ADR6 to get SMTP_ADDR
+*           - Loop all ADR6-SMTP_ADDR values into lt_mail_id
+*    REQ 3: Add current user email via USR21 -> ADR6
+*           - Pass sy-uname as BNAME into USR21 to get PERSNUMBER/ADDRNUMBER
+*           - Pass USR21-PERSNUMBER/ADDRNUMBER into ADR6 to get SMTP_ADDR
+*           - Append ADR6-SMTP_ADDR to lt_mail_id
+*           - Also added: spot vendor check (lv_flag) using I_LIFNR and I_RES_CODE
+*    REQ 4: Spot vendor bypass flag (lv_flag)
+*           - Added DATA: lv_flag TYPE char1
+*           - Added CONSTANT: lc_spot_vend_reassign = 'ZSCM_SPOT_VEND_REASSIGN'
+*           - Added lifnr field to lty_zlog_exec_var (and SELECT from ZLOG_EXEC_VAR)
+*           - Check I_LIFNR in ZLOG_EXEC_VAR: NAME=ZSCM_SPOT_VEND_REASSIGN, ACTIVE=X
+*           - Check I_RES_CODE in ZLOG_EXEC_VAR: NAME=ZSCM_SPOT_VEND_LIST, REMARKS=I_RES_CODE, ACTIVE=X
+*           - If both entries found: lv_flag = 'X'
+*    REQ 5: If lv_flag = X: skip Z_SCE_SHIP_FREIGHT_CAL_QWIK and Z_SCE_SEND_MAIL
+*           - Wrapped rate check FM call block in: IF lv_flag NE 'X'
+*           - Changed error condition from: IF lw_freight_amt IS INITIAL AND lw_intr_cng_vend = ''
+*             to: IF lw_freight_amt IS INITIAL AND lv_flag NE 'X'
+*    REQ 6/7: New FM ZSCM_REASSIGN_MAIL_SEND created (see ZSCM_REASSIGN_MAIL_SEND.txt)
+*    REQ 8: If lv_flag = X: call ZSCM_REASSIGN_MAIL_SEND before BAPI_SHIPMENT_CHANGE
+*           - Added DATA: lw_lfa1_adrnr, lt_adr6, lw_adr6, lw_usr21
+*           - Modified SELECT from ZLOG_EXEC_VAR: added lifnr field,
+*             removed gc_mail_id/gc_zscm_intchng_ord from IN clause,
+*             added lc_spot_vend_reassign to IN clause
+*  >>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+
+*----------------------------------------------------------------------
+* TYPE DEFINITIONS
+*----------------------------------------------------------------------
+
+  TYPES:BEGIN OF lty_vttk,
+         tknum TYPE vttk-tknum,
+         shtyp TYPE vttk-shtyp,  ">>>>CURSOR:ADDED (prev change) - Ship type for rate shtyp validation
+         route TYPE vttk-route,
+         signi TYPE vttk-signi,
+         tdlnr TYPE tdlnr,       ">>>>CURSOR:ADDED (prev change) - Current vendor before reassignment
+        END OF lty_vttk.
+
+  TYPES:BEGIN OF lty_log_belt_route,
+         belt TYPE zlog_belt_route-belt,
+         route TYPE zlog_belt_route-route,
+        END OF lty_log_belt_route.
+
+  TYPES:BEGIN OF lty_vttp,
+         tknum TYPE vttp-tknum,
+         tpnum TYPE vttp-tpnum,
+         vbeln TYPE vttp-vbeln,
+        END OF lty_vttp.
+
+  TYPES:BEGIN OF lty_lips,
+         vbeln TYPE lips-vbeln,
+         posnr TYPE lips-posnr,
+         matnr TYPE lips-matnr,  ">>>>CURSOR:ADDED (prev change) - Material for MARC/subformat lookup
+         matkl TYPE lips-matkl,  ">>>>CURSOR:ADDED (prev change) - Material group for sub-business
+         werks TYPE lips-werks,  ">>>>CURSOR:ADDED (prev change) - Plant for MARC lookup
+         spart TYPE lips-spart,  ">>>>CURSOR:ADDED (prev change) - Division for business determination
+         lfimg TYPE lips-lfimg,  ">>>>CURSOR:ADDED (prev change) - Delivery quantity for rate calculation
+         meins TYPE lips-meins,  ">>>>CURSOR:ADDED (prev change) - UOM for KG-to-MT conversion
+         mfrgr TYPE lips-mfrgr,
+        END OF lty_lips.
+
+  TYPES:BEGIN OF lty_scmltclaneven,
+         belt TYPE zscmltclaneven-belt,
+         mfrgr TYPE zscmltclaneven-mfrgr,
+         carrier TYPE zscmltclaneven-carrier,
+         counter TYPE zscmltclaneven-counter,
+         date_from TYPE zscmltclaneven-date_from,
+         date_to TYPE zscmltclaneven-date_to,
+         applevel TYPE zscmltclaneven-applevel,
+         status TYPE zscmltclaneven-status,
+        END OF lty_scmltclaneven.
+
+  TYPES:BEGIN OF lty_log_exec_var,
+         name TYPE zlog_exec_var-name,
+         numb TYPE zlog_exec_var-numb,
+         active TYPE zlog_exec_var-active,
+         lifnr TYPE zlog_exec_var-lifnr,
+        END OF lty_log_exec_var.
+
+  ">>>>CURSOR:MODIFIED (DOI Spot Rate) - Added lifnr field for spot vendor check
+  "                                       Type lty_vttk_cond REMOVED (intra-company logic removed)
+  TYPES:BEGIN OF lty_zlog_exec_var,
+           name      TYPE zlog_exec_var-name,
+           shtyp     TYPE zlog_exec_var-shtyp,
+           shtype    TYPE zlog_exec_var-shtype,
+           mfrgr     TYPE mfrgr,
+           active    TYPE zlog_exec_var-active,
+           remarks   TYPE zlog_exec_var-remarks,
+           transplpt TYPE zlog_exec_var-transplpt,
+           spart     TYPE zlog_exec_var-spart,
+           rfcdest   TYPE rfcdest,
+           ewb_uom_d TYPE txt30,
+           zzpmatkl1 TYPE matkl,
+           errormsg  TYPE natxt,
+           lifnr     TYPE zlog_exec_var-lifnr,  ">>>>CURSOR:ADDED - Spot vendor reassignment check (DOI Spot Rate)
+          END OF lty_zlog_exec_var.
+
+  TYPES:BEGIN OF lty_marc,
+         matnr TYPE marc-matnr,
+         werks TYPE marc-werks,
+         mfrgr TYPE mfrgr,
+        END OF lty_marc.
+
+  TYPES:BEGIN OF lty_tvrab,
+   route TYPE route,
+   knend TYPE knotz,
+  END OF lty_tvrab.
+
+  TYPES:BEGIN OF lty_tzone,
+         land1 TYPE land1,
+         zone1 TYPE lzone,
+        END OF lty_tzone.
+
+  ">>>>CURSOR:REMOVED (DOI Spot Rate) - lty_vttk_cond type removed (intra-company vendor change logic removed)
+  "  TYPES:BEGIN OF lty_vttk_cond,
+  "         tknum     TYPE vttk-tknum,
+  "         tpbez     TYPE vttk-tpbez,
+  "         tdlnr     TYPE tdlnr,
+  "         zzres_des TYPE vttk-zzres_des,
+  "        END OF lty_vttk_cond.
+
+*----------------------------------------------------------------------
+* DATA DECLARATIONS - ORIGINAL
+*----------------------------------------------------------------------
+
+  DATA:lw_vttk TYPE lty_vttk,
+       lt_vttk TYPE TABLE OF lty_vttk,
+       lt_vttk_t TYPE TABLE OF lty_vttk,
+       lw_log_belt_route TYPE lty_log_belt_route,
+       lt_log_belt_route TYPE TABLE OF lty_log_belt_route,
+       lt_log_belt_route_t TYPE TABLE OF lty_log_belt_route,
+       lw_vttp TYPE lty_vttp,
+       lt_vttp TYPE TABLE OF lty_vttp,
+       lt_vttp_t TYPE TABLE OF lty_vttp,
+       lw_lips TYPE lty_lips,
+       lt_lips TYPE TABLE OF lty_lips,
+       lw_scmltclaneven TYPE lty_scmltclaneven,
+       lt_scmltclaneven TYPE TABLE OF lty_scmltclaneven,
+       lw_log_exec_var  TYPE lty_log_exec_var,
+       lt_log_exec_var  TYPE TABLE OF lty_log_exec_var,
+       lw_return        TYPE bapiret2,
+       lv_truckno       TYPE ytruck_no.
+
+  FIELD-SYMBOLS:<lfs_scmltclaneven> TYPE lty_scmltclaneven.
+
+*----------------------------------------------------------------------
+*>>>>CURSOR:MODIFIED (DOI Spot Rate) - Data declarations updated:
+*  REMOVED: lw_intr_cng_vend (intra-company flag), lw_vttk_cond (intra-company structure)
+*  ADDED:   lv_flag (spot vendor bypass), lw_lfa1_adrnr (vendor address),
+*           lt_adr6/lw_adr6 (ADR6 email records), lw_usr21 (user address lookup)
+*----------------------------------------------------------------------
+
+  DATA:lt_marc             TYPE TABLE OF lty_marc,
+         lw_marc             TYPE lty_marc,
+         lt_tvrab            TYPE TABLE OF lty_tvrab,
+         lt_tvrab_tmp        TYPE TABLE OF lty_tvrab,
+         lw_tvrab            TYPE lty_tvrab,
+         lt_tzone            TYPE STANDARD TABLE OF lty_tzone,
+         lw_tzone            TYPE lty_tzone,
+         lt_zlog_exec_var    TYPE TABLE OF lty_zlog_exec_var,
+         lw_zlog_exec_var    TYPE lty_zlog_exec_var,
+         lw_zlog_exec_var1   TYPE lty_zlog_exec_var,
+         lw_business         TYPE zsce_business,
+         lw_sub_business     TYPE zsce_sub_business,
+         lw_sub_format       TYPE zscm_subformat,
+         lw_sub_format1      TYPE zzsubformat,
+         lw_mfrgr_temp       TYPE mfrgr,
+         lw_prod_category    TYPE zscm_prod_cat,
+         lw_ser_prod         TYPE zscm_service_prod,
+         lw_contract_type    TYPE zscm_cont_typ,
+         lt_mail_id          TYPE zehs_email_recipients_tt,
+         lw_mail_id          TYPE zehs_email_recipients_st,
+         lv_freight_amt      TYPE char20,
+         lw_freight_amt      TYPE zfrt_rec_amt,
+         lw_catype           TYPE catyp,
+         lw_add03            TYPE vttk_add03,
+         lt_ret              TYPE TABLE OF bapiret2,
+         lw_objectkey        TYPE balnrext,
+         lt_return_log       TYPE bapiret2_t,
+         lw_return_log       TYPE bapiret2,
+         lw_lfimg            TYPE lfimg,
+         lw_signi            TYPE signi,
+         lt_shipment_det     TYPE zscm_efr_shp_tt,
+         lw_shipment_det     TYPE zscm_efr_shp,
+         lt_shipmentoprd_cat TYPE zscm_efr_shp_tt,
+         lw_shipmentoprd_cat TYPE zscm_efr_shp,
+         lt_tknum            TYPE zscm_ship_tt,
+         lw_tknum            TYPE zscm_ship_st,
+         lt_bus_details      TYPE zbus_subbus_details_t,
+         lw_bus_details      TYPE zbus_subbus_details,
+*        lw_vttk_cond        TYPE lty_vttk_cond,  ">>>>CURSOR:REMOVED (DOI Spot Rate) - intra-company logic removed
+*        lw_intr_cng_vend    TYPE char1,           ">>>>CURSOR:REMOVED (DOI Spot Rate) - intra-company logic removed
+         lw_rate_app         TYPE char1,
+         lw_global_flag      TYPE char1,
+         lw_gbl_old_tdlnr    TYPE tdlnr,
+         lw_knumh            TYPE knumh,
+         lv_flag             TYPE char1,           ">>>>CURSOR:ADDED (DOI Spot Rate) - Spot vendor bypass flag
+         lw_lfa1_adrnr       TYPE adrnr,           ">>>>CURSOR:ADDED (DOI Spot Rate) - Vendor address number from LFA1
+         lt_adr6             TYPE STANDARD TABLE OF adr6,  ">>>>CURSOR:ADDED (DOI Spot Rate) - ADR6 email records
+         lw_adr6             TYPE adr6,            ">>>>CURSOR:ADDED (DOI Spot Rate) - ADR6 work area
+         lw_usr21            TYPE usr21.           ">>>>CURSOR:ADDED (DOI Spot Rate) - USR21 user address record
+
+TYPES: BEGIN OF lty_zscm_shp_ch_logs,
+         mandt   TYPE mandt,
+         tknum   TYPE tknum,
+         counter TYPE z_counter,
+       END OF lty_zscm_shp_ch_logs.
+
+DATA: lt_zscm_shp_ch_logs        TYPE TABLE OF lty_zscm_shp_ch_logs,
+      lw_zscm_shp_ch_logs        TYPE lty_zscm_shp_ch_logs,
+      lw_zscm_shp_ch_logs_insert TYPE zscm_shp_ch_logs,
+      lv_counter .
+
+*----------------------------------------------------------------------
+*>>>>CURSOR:MODIFIED (DOI Spot Rate) - Constants updated:
+*  REMOVED: gc_mail_id (mail list now built from LFA1/ADR6, not config table)
+*  ADDED:   lc_spot_vend_reassign (for spot vendor check via ZLOG_EXEC_VAR)
+*----------------------------------------------------------------------
+
+  CONSTANTS:
+      lc_zscm_efr_check_reassign TYPE rvari_vnam VALUE 'ZSCM_EFR_CHECK_REASSIGN',
+      gc_business                TYPE rvari_vnam VALUE 'SCME_PF_BUSINESS',
+      gc_business_id             TYPE rvari_vnam VALUE 'SCME_PF_BUSINESSID',
+      gc_product_cat             TYPE rvari_vnam VALUE 'SCME_PRODUCTCATEG_EXP',
+      gc_subform_id              TYPE rvari_vnam VALUE 'SCME_SUBFORMATID',
+      gc_pol_subform_id          TYPE rvari_vnam VALUE 'SCME_POLM_SUBFORMATID',
+      gc_servcat                 TYPE rvari_vnam VALUE 'SCME_PF_TMS_SERVCAT',
+      gc_rate_validate           TYPE rvari_vnam VALUE 'ZSCE_QWIK_RATE_VALIDATE',
+*     gc_mail_id                 TYPE rvari_vnam VALUE 'ZSCE_QWIK_RESTRICT_EXEC_MAILID',  ">>>>CURSOR:REMOVED (DOI Spot Rate) - mail list now built from LFA1/ADR6
+      gc_validate_shtyp          TYPE rvari_vnam VALUE 'ZSCE_QWIK_RATE_VALIDATE_SHTYP',
+      gc_vendor_change           TYPE rvari_vnam VALUE 'ZSCM_SHP_VEND_CHANGE_REST_CDR',
+      gc_subformatid             TYPE rvari_vnam VALUE 'SCME_CHK_MFG_MARC_SUBFORMATID',
+      lc_to                      TYPE zehs_email_type VALUE 'TO',
+      gc_zscm_intchng_ord        TYPE rvari_vnam VALUE 'ZSCM_INTCHNG_ORD',  ">>>>CURSOR:NOTE - kept for reference; block using it removed
+      gc_r13                     TYPE rvari_vnam VALUE 'TRANSPORT FAILURE (SAME RATE)',
+      gc_r16                     TYPE rvari_vnam VALUE 'BUSINESS EXIGENCY (SAME RATE)',
+      lc_z_scm_get_business      TYPE rvari_vnam VALUE 'Z_SCM_GET_BUSINESS',
+      lc_business                TYPE rvari_vnam VALUE 'ZSCM_GET_RPL_BUS',
+      lc_subbusiness             TYPE rvari_vnam VALUE 'ZSCM_GET_RPL_SUB',
+      lc_scm_get_sub_prod_id     TYPE rvari_vnam VALUE 'Z_SCM_GET_SUB_PROD_ID',
+      lc_zscm_get_rpl_sub        TYPE rvari_vnam VALUE 'ZSCM_GET_RPL_SUB',
+      lc_subformat               TYPE rvari_vnam VALUE 'ZSCM_RPL_GET_SUBFORMAT',
+      lc_spot_vend_list          TYPE rvari_vnam VALUE 'ZSCM_SPOT_VEND_LIST',
+      lc_spot_vend_reassign      TYPE rvari_vnam VALUE 'ZSCM_SPOT_VEND_REASSIGN'.  ">>>>CURSOR:ADDED (DOI Spot Rate) - Spot vendor reassignment config key
+
+*----------------------------------------------------------------------
+* RANGES
+*----------------------------------------------------------------------
+
+  RANGES:lr_shipno FOR i_shipno,
+         lr_lifnr  FOR i_lifnr,
+         lr_mfrgr  FOR lw_lips-mfrgr.
+
+*----------------------------------------------------------------------
+* BUILD RANGES
+*----------------------------------------------------------------------
+
+  IF NOT i_shipno IS INITIAL.
+    CLEAR:lr_shipno[].
+    lr_shipno-sign = 'I'.lr_shipno-option = 'EQ'.
+    lr_shipno-low = i_shipno. lr_shipno-high = ''.
+    APPEND lr_shipno TO lr_shipno.
+    CLEAR:lr_shipno.
+  ENDIF.
+
+  IF NOT i_lifnr IS INITIAL.
+    CLEAR:lr_lifnr[].
+    lr_lifnr-sign = 'I'.lr_lifnr-option = 'EQ'.
+    lr_lifnr-low = i_lifnr. lr_lifnr-high = ''.
+    APPEND lr_lifnr TO lr_lifnr.
+    CLEAR:lr_lifnr.
+  ENDIF.
+
+*----------------------------------------------------------------------
+* DATA SELECTION
+*----------------------------------------------------------------------
+
+  IF NOT lr_shipno[] IS INITIAL.
+    SELECT tknum
+           shtyp    ">>>>CURSOR:ADDED (prev change) - Ship type for rate shtyp validation
+           route
+           signi
+           tdlnr    ">>>>CURSOR:ADDED (prev change) - Current (old) vendor on shipment
+    FROM vttk INTO TABLE lt_vttk
+    WHERE tknum IN lr_shipno[].
+
+    IF sy-subrc = 0.
+      SORT lt_vttk BY tknum.
+      lt_vttk_t[] = lt_vttk[].
+      SORT lt_vttk_t BY route.
+      DELETE ADJACENT DUPLICATES FROM lt_vttk_t COMPARING route.
+
+      ">>>>CURSOR:ADDED (prev change) - Select TVRAB and TZONE for domestic India shipment check
+      IF lt_vttk_t[] IS NOT INITIAL.
+        SELECT route
+               knend
+          FROM tvrab
+          INTO TABLE lt_tvrab
+          FOR ALL ENTRIES IN lt_vttk_t
+          WHERE route = lt_vttk_t-route.
+        IF sy-subrc = 0.
+          SORT lt_tvrab BY route.
+          lt_tvrab_tmp[] = lt_tvrab[].
+          SORT lt_tvrab_tmp BY knend.
+          DELETE lt_tvrab_tmp WHERE knend IS INITIAL.
+          DELETE ADJACENT DUPLICATES FROM lt_tvrab_tmp COMPARING knend.
+
+          IF lt_tvrab_tmp[] IS NOT INITIAL.
+            SELECT land1
+                   zone1
+              FROM tzone
+              INTO TABLE lt_tzone
+              FOR ALL ENTRIES IN lt_tvrab_tmp
+              WHERE zone1 = lt_tvrab_tmp-knend.
+            IF sy-subrc = 0.
+              SORT lt_tzone BY zone1.
+            ENDIF.
+          ENDIF.
+        ENDIF.
+      ENDIF.
+      ">>>>CURSOR:ADDED END (prev change)
+
+      IF lt_vttk_t[] IS NOT INITIAL.
+        SELECT belt
+               route
+          FROM zlog_belt_route INTO TABLE lt_log_belt_route
+          FOR ALL ENTRIES IN lt_vttk_t
+          WHERE route = lt_vttk_t-route.
+        IF sy-subrc = 0.
+          SORT lt_log_belt_route BY belt.
+          lt_log_belt_route_t[] = lt_log_belt_route[].
+          DELETE ADJACENT DUPLICATES FROM lt_log_belt_route_t COMPARING belt.
+        ENDIF.
+      ENDIF.
+
+      SELECT tknum
+             tpnum
+             vbeln
+        FROM vttp INTO TABLE lt_vttp
+        FOR ALL ENTRIES IN lt_vttk
+        WHERE tknum = lt_vttk-tknum.
+      IF sy-subrc = 0.
+        SORT lt_vttp BY vbeln.
+        lt_vttp_t[] = lt_vttp[].
+        DELETE ADJACENT DUPLICATES FROM lt_vttp_t COMPARING vbeln.
+        IF NOT lt_vttp_t[] IS INITIAL.
+          SELECT vbeln
+                 posnr
+                 matnr    ">>>>CURSOR:ADDED (prev change) - Material for MARC/subformat lookup
+                 matkl    ">>>>CURSOR:ADDED (prev change) - Material group for sub-business
+                 werks    ">>>>CURSOR:ADDED (prev change) - Plant for MARC lookup
+                 spart    ">>>>CURSOR:ADDED (prev change) - Division for business determination
+                 lfimg    ">>>>CURSOR:ADDED (prev change) - Delivery qty for rate calculation
+                 meins    ">>>>CURSOR:ADDED (prev change) - UOM for KG-to-MT conversion
+                 mfrgr
+            FROM lips INTO TABLE lt_lips
+            FOR ALL ENTRIES IN lt_vttp_t
+            WHERE vbeln = lt_vttp_t-vbeln.
+          IF sy-subrc = 0.
+            SORT lt_lips BY vbeln posnr.
+            CLEAR:lr_mfrgr[].
+            LOOP AT lt_lips INTO lw_lips.
+              lr_mfrgr-sign = 'I'. lr_mfrgr-option = 'EQ'.
+              lr_mfrgr-low = lw_lips-mfrgr. lr_mfrgr-high = ''.
+              APPEND lr_mfrgr TO lr_mfrgr.
+              CLEAR:lr_mfrgr.
+            ENDLOOP.
+
+            ">>>>CURSOR:ADDED (prev change) - Select MARC for mfrgr override in sub-format determination
+            SELECT matnr
+                   werks
+                   mfrgr
+              FROM marc
+              INTO TABLE lt_marc
+              FOR ALL ENTRIES IN lt_lips
+              WHERE matnr = lt_lips-matnr
+                AND werks = lt_lips-werks.
+            IF sy-subrc = 0.
+              SORT lt_marc BY matnr werks.
+            ENDIF.
+            ">>>>CURSOR:ADDED END (prev change)
+
+          ENDIF.
+        ENDIF.
+      ENDIF.
+      IF lt_log_belt_route_t[] IS NOT INITIAL.
+        SELECT belt
+               mfrgr
+               carrier
+               counter
+               date_from
+               date_to
+               applevel
+               status
+          FROM zscmltclaneven INTO TABLE lt_scmltclaneven
+          FOR ALL ENTRIES IN lt_log_belt_route_t
+          WHERE belt = lt_log_belt_route_t-belt.
+        IF sy-subrc = 0.
+          SORT lt_scmltclaneven BY belt mfrgr carrier.
+          DELETE lt_scmltclaneven WHERE carrier NOT IN lr_lifnr[].
+          DELETE lt_scmltclaneven WHERE mfrgr NOT IN lr_mfrgr[].
+          DELETE lt_scmltclaneven WHERE date_from GT sy-datum.
+          DELETE lt_scmltclaneven WHERE date_to LT sy-datum.
+          DELETE lt_scmltclaneven WHERE applevel NE 'A2'.
+          DELETE lt_scmltclaneven WHERE status NE 'R'.
+        ENDIF.
+      ENDIF.
+    ENDIF.
+  ENDIF.
+
+*----------------------------------------------------------------------
+* ERROR CHECK & RATE VALIDATION
+*----------------------------------------------------------------------
+
+  CLEAR:et_return[].
+  IF lt_scmltclaneven[] IS INITIAL.
+    lw_return-type = 'E'.
+    lw_return-id   = 'ZLOG'.
+    lw_return-number = '000'.
+    CONCATENATE 'Vendor re-assignment master data not maintained/approved' i_lifnr
+    INTO lw_return-message SEPARATED BY space.
+    APPEND lw_return TO et_return.
+    CLEAR:lw_return.
+
+  ELSE.
+
+    " Fetch shipment type and other parameter details from configuration table
+    SELECT  name
+         shtyp
+         shtype
+         mfrgr
+         active
+         remarks
+         transplpt
+         spart
+         rfcdest
+         ewb_uom_d
+         zzpmatkl1
+         errormsg
+         lifnr           ">>>>CURSOR:ADDED (DOI Spot Rate) - For spot vendor reassignment check
+    FROM zlog_exec_var
+    INTO TABLE lt_zlog_exec_var
+   WHERE name  IN (gc_business,gc_product_cat,gc_subform_id,gc_servcat,gc_business_id,
+                   gc_rate_validate,gc_validate_shtyp,gc_pol_subform_id,  ">>>>CURSOR:MODIFIED (DOI Spot Rate) - removed gc_mail_id, gc_zscm_intchng_ord
+                   gc_vendor_change,gc_subformatid,lc_zscm_efr_check_reassign,
+                   lc_z_scm_get_business,lc_business,lc_subbusiness,lc_scm_get_sub_prod_id,
+                   lc_zscm_get_rpl_sub,lc_subformat,lc_spot_vend_list,
+                   lc_spot_vend_reassign)  ">>>>CURSOR:ADDED (DOI Spot Rate) - spot vendor check key
+           AND active = abap_true.
+    IF sy-subrc IS INITIAL.
+      CLEAR : lw_business, lw_zlog_exec_var.
+      " Get the Business ID by passing the business_id
+      READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var WITH KEY name = gc_business_id.
+      IF sy-subrc = 0.
+        lw_business = lw_zlog_exec_var-remarks.
+      ENDIF.
+    ELSE.
+      CLEAR : lt_zlog_exec_var.
+    ENDIF.
+
+    ">>>>CURSOR:REMOVED (DOI Spot Rate) - Old mail list building from gc_mail_id config table entries
+    "  LOOP AT lt_zlog_exec_var INTO lw_zlog_exec_var WHERE name = gc_mail_id.
+    "    lw_mail_id-email_type = lc_to.
+    "    lw_mail_id-mail_id = lw_zlog_exec_var-remarks.
+    "    APPEND lw_mail_id TO lt_mail_id.
+    "    CLEAR:lw_mail_id.
+    "  ENDLOOP.
+
+    " Re-sort tables to support binary search in rate validation reads
+    SORT:lt_vttk BY tknum,
+         lt_vttp BY tknum,
+         lt_lips BY vbeln,
+         lt_tvrab BY route,
+         lt_tzone BY zone1.
+
+    READ TABLE lt_vttk INTO lw_vttk WITH KEY tknum = i_shipno BINARY SEARCH.
+    IF sy-subrc IS INITIAL.
+      " Capture current (old) vendor on shipment before reassignment
+      lw_gbl_old_tdlnr = lw_vttk-tdlnr.
+
+      ">>>>CURSOR:ADDED BEGIN (DOI Spot Rate - REQ 2) - Build mail list from old vendor via LFA1 -> ADR6
+      " Pass lw_vttk-tdlnr (old vendor) as LIFNR into LFA1 to get ADRNR
+      CLEAR: lw_lfa1_adrnr, lt_adr6[], lt_mail_id[].
+      IF lw_vttk-tdlnr IS NOT INITIAL.
+        SELECT SINGLE adrnr FROM lfa1 INTO lw_lfa1_adrnr
+          WHERE lifnr = lw_vttk-tdlnr.
+        IF sy-subrc = 0 AND lw_lfa1_adrnr IS NOT INITIAL.
+          " Pass LFA1-ADRNR as ADDRNUMBER into ADR6 to get all SMTP_ADDR values
+          SELECT * FROM adr6 INTO TABLE lt_adr6
+            WHERE addrnumber = lw_lfa1_adrnr.
+          IF sy-subrc = 0.
+            " Loop all ADR6-SMTP_ADDR values into lt_mail_id
+            LOOP AT lt_adr6 INTO lw_adr6.
+              IF lw_adr6-smtp_addr IS NOT INITIAL.
+                lw_mail_id-email_type = lc_to.
+                lw_mail_id-mail_id    = lw_adr6-smtp_addr.
+                APPEND lw_mail_id TO lt_mail_id.
+                CLEAR lw_mail_id.
+              ENDIF.
+            ENDLOOP.
+          ENDIF.
+        ENDIF.
+      ENDIF.
+      ">>>>CURSOR:ADDED END (DOI Spot Rate - REQ 2)
+
+      ">>>>CURSOR:ADDED BEGIN (DOI Spot Rate - REQ 3) - Add current user email via USR21 -> ADR6
+      " Pass sy-uname as BNAME into USR21 to get PERSNUMBER and ADDRNUMBER
+      CLEAR: lw_usr21, lw_adr6.
+      SELECT SINGLE persnumber addrnumber FROM usr21
+        INTO CORRESPONDING FIELDS OF lw_usr21
+        WHERE bname = sy-uname.
+      IF sy-subrc = 0.
+        " Pass USR21-PERSNUMBER and USR21-ADDRNUMBER into ADR6 to get SMTP_ADDR
+        SELECT SINGLE * FROM adr6 INTO lw_adr6
+          WHERE persnumber = lw_usr21-persnumber
+            AND addrnumber = lw_usr21-addrnumber.
+        IF sy-subrc = 0 AND lw_adr6-smtp_addr IS NOT INITIAL.
+          lw_mail_id-email_type = lc_to.
+          lw_mail_id-mail_id    = lw_adr6-smtp_addr.
+          APPEND lw_mail_id TO lt_mail_id.
+          CLEAR lw_mail_id.
+        ENDIF.
+      ENDIF.
+      ">>>>CURSOR:ADDED END (DOI Spot Rate - REQ 3)
+
+      ">>>>CURSOR:ADDED BEGIN (DOI Spot Rate - REQ 4) - Spot vendor bypass flag logic
+      " Check if I_LIFNR has entry in ZLOG_EXEC_VAR with NAME = ZSCM_SPOT_VEND_REASSIGN
+      CLEAR lv_flag.
+      READ TABLE lt_zlog_exec_var TRANSPORTING NO FIELDS
+        WITH KEY name   = lc_spot_vend_reassign
+                 lifnr  = i_lifnr
+                 active = abap_true.
+      IF sy-subrc = 0.
+        " Check if I_RES_CODE has entry in ZLOG_EXEC_VAR with NAME = ZSCM_SPOT_VEND_LIST in REMARKS
+        READ TABLE lt_zlog_exec_var TRANSPORTING NO FIELDS
+          WITH KEY name    = lc_spot_vend_list
+                   remarks = i_res_code
+                   active  = abap_true.
+        IF sy-subrc = 0.
+          " Both entries exist -> set spot vendor flag to bypass rate check
+          lv_flag = abap_true.
+        ENDIF.
+      ENDIF.
+      ">>>>CURSOR:ADDED END (DOI Spot Rate - REQ 4)
+
+      " 1. Check if rate validation is enabled for this ship type
+      READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var WITH KEY name = gc_validate_shtyp
+                                                                  shtyp = lw_vttk-shtyp.
+      IF sy-subrc = 0.
+        " Check if route is domestic India via zone assignment
+        READ TABLE lt_tvrab INTO lw_tvrab WITH KEY route = lw_vttk-route BINARY SEARCH.
+        IF sy-subrc = 0.
+          READ TABLE lt_tzone INTO lw_tzone WITH KEY zone1 = lw_tvrab-knend BINARY SEARCH.
+          IF sy-subrc = 0 AND lw_tzone-land1 = 'IN'.
+            READ TABLE lt_vttp INTO lw_vttp WITH KEY tknum = lw_vttk-tknum BINARY SEARCH.
+            IF sy-subrc IS INITIAL.
+              READ TABLE lt_lips INTO lw_lips WITH KEY vbeln = lw_vttp-vbeln BINARY SEARCH.
+              IF sy-subrc IS INITIAL.
+                " Check if rate validation is active for this mfrgr
+                READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var WITH KEY name = gc_rate_validate
+                                                                          mfrgr = lw_lips-mfrgr.
+                IF sy-subrc = 0 AND lw_zlog_exec_var-active = abap_true.
+                  lw_rate_app = abap_true.
+
+                  " 2. Get the Sub-Business ID by passing the business
+                  READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var WITH KEY name = gc_business
+                                                                             spart = lw_lips-spart
+                                                                             zzpmatkl1 = lw_lips-matkl.
+                  IF sy-subrc = 0.
+                    lw_sub_business = lw_zlog_exec_var-remarks.
+                  ELSE.
+                    READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var WITH KEY name = gc_business
+                                                                               spart = lw_lips-spart.
+                    IF sy-subrc IS INITIAL.
+                      lw_sub_business = lw_zlog_exec_var-remarks.
+                    ENDIF.
+                  ENDIF.
+                  CLEAR lw_zlog_exec_var.
+                  READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var WITH KEY name = gc_product_cat
+                                                                             shtyp = lw_vttk-shtyp.
+                  IF sy-subrc = 0.
+                    lw_sub_business = lw_zlog_exec_var-rfcdest.
+                  ENDIF.
+
+                  " 3. Get the Sub-Format by passing subform
+                  CLEAR lw_zlog_exec_var.
+                  READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var WITH KEY name = gc_subformatid
+                                                                             mfrgr = lw_lips-mfrgr.
+                  IF sy-subrc = 0.
+                    READ TABLE lt_marc INTO lw_marc WITH KEY matnr = lw_lips-matnr
+                                                            werks = lw_lips-werks BINARY SEARCH.
+                    IF sy-subrc = 0.
+                      lw_mfrgr_temp = lw_marc-mfrgr.
+                    ENDIF.
+                  ELSE.
+                    lw_mfrgr_temp = lw_lips-mfrgr.
+                  ENDIF.
+
+                  CLEAR lw_zlog_exec_var.
+                  READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var WITH KEY name = gc_subform_id
+                                                                             mfrgr = lw_mfrgr_temp.
+                  IF sy-subrc = 0.
+                    IF lw_zlog_exec_var-remarks IS NOT INITIAL.
+                      lw_sub_format = lw_zlog_exec_var-remarks.
+                    ELSE.
+                      lw_sub_format = lw_zlog_exec_var-rfcdest.
+                    ENDIF.
+                  ELSE.
+                    READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var WITH KEY name = gc_business
+                                                                               spart = lw_lips-spart.
+                    IF sy-subrc = 0.
+                      lw_sub_format = lw_zlog_exec_var-rfcdest.
+                    ENDIF.
+                  ENDIF.
+
+                  READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var WITH KEY name = gc_pol_subform_id
+                                                                             mfrgr = lw_mfrgr_temp.
+                  IF sy-subrc = 0.
+                    IF lw_zlog_exec_var-remarks IS NOT INITIAL.
+                      lw_sub_format = lw_zlog_exec_var-remarks.
+                    ENDIF.
+                  ENDIF.
+
+                  " 4. Get the product category
+                  READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var WITH KEY name = gc_product_cat
+                                                                             shtyp = lw_vttk-shtyp.
+                  IF sy-subrc = 0.
+                    lw_prod_category = lw_zlog_exec_var-remarks.
+                  ELSE.
+                    READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var WITH KEY name = gc_business
+                                                                               spart = lw_lips-spart.
+                    IF sy-subrc = 0.
+                      lw_prod_category = lw_zlog_exec_var-ewb_uom_d.
+                    ENDIF.
+                  ENDIF.
+
+                  " BOC Eswara - Get product category via EFR FM
+                  lw_shipment_det-tknum   = i_shipno.
+                  lw_shipment_det-cn_date = sy-datum.
+                  lw_shipment_det-tdlnr   = i_lifnr.
+                  APPEND lw_shipment_det TO lt_shipment_det.
+                  CLEAR lw_shipment_det.
+
+                  IF lt_shipment_det IS NOT INITIAL.
+                    CALL FUNCTION 'Z_EFR_PROD_CAT'
+                      EXPORTING
+                        it_shipment_det     = lt_shipment_det
+                      IMPORTING
+                        et_shipmentoprd_cat = lt_shipmentoprd_cat.
+
+                    READ TABLE lt_shipmentoprd_cat INTO lw_shipmentoprd_cat WITH KEY tknum = i_shipno.
+                    IF sy-subrc = 0 AND lw_shipmentoprd_cat-product_cat IS NOT INITIAL.
+                      lw_prod_category = lw_shipmentoprd_cat-product_cat.
+                    ENDIF.
+                  ENDIF.
+                  " EOC Eswara
+
+                  " 5. Get the service product
+                  READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var WITH KEY name = gc_servcat
+                                                                             shtyp = lw_vttk-shtyp.
+                  IF sy-subrc IS INITIAL.
+                    lw_ser_prod = lw_zlog_exec_var-remarks.
+                  ENDIF.
+                  CLEAR: lw_sub_format1.
+                  lw_sub_format1 = lw_sub_format.
+
+                  " SOC BY OMKAR MORE ON 04.07.2025 CD:8084263 TR:RD2K9A59AT
+                  " RATE CHECK VALIDATIONS FOR RPL BUSINESS
+                  READ TABLE lt_zlog_exec_var TRANSPORTING NO FIELDS
+                    WITH KEY name   = lc_z_scm_get_business
+                             active = abap_true.
+                  IF sy-subrc = 0.
+                    CLEAR:lw_tknum,lt_tknum[],lt_bus_details[].
+                    lw_tknum-tknum = i_shipno.
+                    APPEND lw_tknum TO lt_tknum.
+
+                    IF lt_tknum IS NOT INITIAL.
+                      CALL FUNCTION 'Z_SCM_GET_BUSINESS'
+                        EXPORTING
+                          it_tknum       = lt_tknum
+                        IMPORTING
+                          et_bus_details = lt_bus_details.
+
+                      IF lt_bus_details IS NOT INITIAL.
+                        " BUSINESS
+                        CLEAR lw_bus_details.
+                        READ TABLE lt_bus_details INTO lw_bus_details INDEX 1.
+                        IF sy-subrc = 0.
+                          lw_business = lw_bus_details-business_id+0(10).
+                          CLEAR lw_zlog_exec_var.
+                          READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var
+                            WITH KEY name   = lc_business
+                                     active = abap_true.
+                          IF sy-subrc = 0 AND
+                           ( lw_zlog_exec_var-remarks+0(40) EQ lw_bus_details-business_id ).
+                            CLEAR lw_vttp.
+                            READ TABLE lt_vttp INTO lw_vttp
+                              WITH KEY tknum = lw_vttk-tknum BINARY SEARCH.
+                            IF sy-subrc = 0.
+                              CLEAR lw_lips.
+                              READ TABLE lt_lips INTO lw_lips
+                                WITH KEY vbeln = lw_vttp-vbeln BINARY SEARCH.
+                              IF sy-subrc = 0.
+                                " SUB BUSINESS
+                                CLEAR lw_zlog_exec_var.
+                                READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var
+                                  WITH KEY name   = lc_subbusiness
+                                           active = abap_true
+                                           spart  = lw_lips-spart.
+                                IF sy-subrc = 0.
+                                  lw_sub_business = lw_zlog_exec_var-remarks+0(10).
+                                ENDIF.
+                              ENDIF.
+                            ENDIF.
+                          ENDIF.
+                        ENDIF.
+                      ENDIF.
+                    ENDIF.
+                  ENDIF.
+
+                  " SUB FORMAT
+                  CLEAR lw_vttp.
+                  READ TABLE lt_vttp INTO lw_vttp WITH KEY tknum = lw_vttk-tknum BINARY SEARCH.
+                  IF sy-subrc = 0.
+                    CLEAR lw_lips.
+                    READ TABLE lt_lips INTO lw_lips WITH KEY vbeln = lw_vttp-vbeln BINARY SEARCH.
+                    IF sy-subrc = 0.
+                      READ TABLE lt_zlog_exec_var TRANSPORTING NO FIELDS
+                        WITH KEY name   = lc_scm_get_sub_prod_id
+                                 active = abap_true.
+                      IF sy-subrc = 0.
+                        CLEAR lw_zlog_exec_var.
+                        READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var
+                          WITH KEY name   = lc_zscm_get_rpl_sub
+                                   active  = abap_true
+                                   remarks = lw_sub_business
+                                   spart   = lw_lips-spart.
+                        IF sy-subrc = 0.
+                          lw_sub_format = lw_zlog_exec_var-rfcdest.
+                        ENDIF.
+                        CLEAR lw_zlog_exec_var.
+                        READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var
+                          WITH KEY name     = lc_subformat
+                                   mfrgr    = lw_lips-mfrgr
+                                   active   = abap_true
+                                   errormsg = lw_sub_business.
+                        IF sy-subrc = 0.
+                          lw_sub_format = lw_zlog_exec_var-remarks+0(45).
+                        ENDIF.
+                      ENDIF.
+                    ENDIF.
+                  ENDIF.
+                  " EOC BY OMKAR MORE ON 04.07.2025 CD:8084263 TR:RD2K9A59AT
+
+                  CALL FUNCTION 'Z_SCE_CONTRACT_TYPE'
+                    EXPORTING
+                      i_business        = lw_business
+                      i_sub_business    = lw_sub_business
+                      i_sub_format      = lw_sub_format
+                      i_prod_category   = lw_prod_category
+                      i_service_product = lw_ser_prod
+                    IMPORTING
+                      e_contract_type   = lw_contract_type.
+
+                  " BOC by Eswara on 03.11.2020 - Unit conversion KG to MT
+                  CLEAR: lw_lfimg.
+                  IF lw_lips-meins EQ 'KG'.
+                    CALL FUNCTION 'UNIT_CONVERSION_SIMPLE'
+                      EXPORTING
+                        input                = lw_lips-lfimg
+                        unit_in              = 'KG'
+                        unit_out             = 'MT'
+                      IMPORTING
+                        output               = lw_lfimg
+                      EXCEPTIONS
+                        conversion_not_found = 1
+                        division_by_zero     = 2
+                        input_invalid        = 3
+                        output_invalid       = 4
+                        overflow             = 5
+                        type_invalid         = 6
+                        units_missing        = 7
+                        unit_in_not_found    = 8
+                        unit_out_not_found   = 9
+                        OTHERS               = 10.
+                  ELSE.
+                    lw_lfimg = lw_lips-lfimg.
+                  ENDIF.
+                  " EOC by Eswara
+
+                  " SOC by Omkar More on 17.01.2025 CD:8081126 TR:RD2K9A520O
+                  " EFR contract check for this shipment/vendor combination
+                  READ TABLE lt_zlog_exec_var TRANSPORTING NO FIELDS
+                    WITH KEY name   = lc_zscm_efr_check_reassign
+                             shtyp  = lw_vttk-shtyp
+                             active = abap_true.
+                  IF sy-subrc = 0.
+                    " Check EFR only if vendor is actually changing
+                    IF lw_vttk-tdlnr NE i_lifnr.
+                      CLEAR lt_return_log[].
+                      CALL FUNCTION 'Z_SCM_EFR_CHECK'
+                        EXPORTING
+                          im_tknum  = i_shipno
+                          im_tdlnr  = i_lifnr
+                        IMPORTING
+                          et_return = lt_return_log.
+                      IF lt_return_log IS NOT INITIAL.
+                        CLEAR lw_return_log.
+                        READ TABLE lt_return_log INTO lw_return_log WITH KEY type = 'E'.
+                        IF sy-subrc = 0.
+                          APPEND lw_return_log TO et_return.
+                          RETURN.
+                        ENDIF.
+                      ENDIF.
+                    ENDIF.
+                  ENDIF.
+                  " EOC by Omkar More on 17.01.2025
+
+                  IF lw_sub_format IS NOT INITIAL.
+                    lw_sub_format1 = lw_sub_format.
+                  ENDIF.
+
+                  ">>>>CURSOR:ADDED BEGIN (DOI Spot Rate - REQ 5) - Wrap rate check FM in lv_flag NE 'X' guard
+                  "  When lv_flag = 'X' (spot vendor scenario), skip Z_SCE_SHIP_FREIGHT_CAL_QWIK entirely
+                  IF lv_flag NE 'X'.
+                  ">>>>CURSOR:ADDED END
+
+                  " FM to check shipment rate for the new vendor
+                  lv_truckno = lw_vttk-signi+0(15).
+                  CALL FUNCTION 'Z_SCE_SHIP_FREIGHT_CAL_QWIK'
+                    EXPORTING
+                      i_tknum         = i_shipno
+                      i_contract_type = lw_contract_type
+                      i_tdlnr         = i_lifnr
+                      i_truck_no      = lv_truckno"lw_vttk-signi
+                      i_quan          = lw_lfimg
+                      i_confirm       = abap_true
+                      i_global_flag   = lw_global_flag
+                      i_sub_format    = lw_sub_format1
+                      i_old_tdlnr     = lw_gbl_old_tdlnr
+                    IMPORTING
+                      e_freight_amt   = lw_freight_amt
+                      et_return       = lt_ret
+                      e_catype        = lw_catype
+                      e_add03         = lw_add03
+                      e_knumh         = lw_knumh.
+
+                  " Log rate check result
+                  IF lw_freight_amt IS NOT INITIAL.
+                    lw_return_log-type = 'S'.
+                  ELSE.
+                    lw_return_log-type = 'E'.
+                  ENDIF.
+                  lw_return_log-id     = sy-tabix.
+                  lw_return_log-number = '000'.
+                  APPEND lw_return_log TO lt_return_log.
+                  CLEAR: lw_return_log.
+
+                  CLEAR lv_freight_amt.
+                  lv_freight_amt = lw_freight_amt.
+                  CONCATENATE i_shipno lw_sub_format1 lw_contract_type
+                              lw_global_flag lv_freight_amt
+                  INTO lw_objectkey SEPARATED BY '/'.
+
+                  CALL FUNCTION 'Z_APPLICATION_LOG_CREATE'
+                    EXPORTING
+                      i_objectkey = lw_objectkey
+                      i_object    = 'ZSCE'
+                      i_subobject = 'SHP_REASSIGN'
+                      it_return   = lt_return_log.
+
+                  CLEAR: lw_objectkey, lw_return_log, lt_return_log.
+
+                  ">>>>CURSOR:ADDED BEGIN (DOI Spot Rate - REQ 5) - Close rate check guard
+                  ENDIF. " IF lv_flag NE 'X'
+                  ">>>>CURSOR:ADDED END
+
+                  ">>>>CURSOR:REMOVED BEGIN (DOI Spot Rate - REQ 1) - Intra-company vendor change check removed
+                  "  CLEAR: lw_intr_cng_vend, lw_vttk_cond.
+                  "  SELECT SINGLE tknum
+                  "                tpbez
+                  "                tdlnr
+                  "                zzres_des
+                  "    FROM vttk INTO lw_vttk_cond
+                  "   WHERE tknum = i_shipno.
+                  "  IF sy-subrc = 0.
+                  "    READ TABLE lt_zlog_exec_var INTO lw_zlog_exec_var1
+                  "      WITH KEY name = gc_zscm_intchng_ord.
+                  "    IF lw_zlog_exec_var1-remarks = lw_vttk_cond-zzres_des.
+                  "      IF lw_vttk_cond-tpbez IS NOT INITIAL AND
+                  "*       ( lw_vttk_cond-zzres_des = gc_r13 OR lw_vttk_cond-zzres_des = gc_r16 ).
+                  "       ( lw_vttk_cond-zzres_des = i_res_code ).
+                  "        lw_intr_cng_vend = 'X'.
+                  "      ENDIF.
+                  "    ENDIF.
+                  "  ENDIF.
+                  ">>>>CURSOR:REMOVED END
+
+                  ">>>>CURSOR:MODIFIED (DOI Spot Rate - REQ 5) - Condition updated:
+                  "  OLD: IF lw_freight_amt IS INITIAL AND lw_intr_cng_vend = ''.
+                  "  NEW: IF lw_freight_amt IS INITIAL AND lv_flag NE 'X'.
+                  "  When lv_flag = 'X', freight_amt is INITIAL (rate check skipped),
+                  "  but condition is FALSE -> falls to ELSE -> proceeds to BAPI call
+                  IF lw_freight_amt IS INITIAL AND lv_flag NE 'X'.
+                    IF lt_mail_id IS NOT INITIAL.
+                      lw_signi = lw_vttk-signi.
+                      CALL FUNCTION 'Z_SCE_SEND_MAIL'
+                        EXPORTING
+                          im_tknum  = i_shipno
+                          im_signi  = lw_signi
+                          im_route  = lw_vttk-route
+                          im_mfrgr  = lw_lips-mfrgr
+                          it_mailid = lt_mail_id
+                          im_tdlnr  = i_lifnr
+                        IMPORTING
+                          et_return = lt_ret.
+                    ENDIF.
+                    lw_return-type    = 'E'.
+                    lw_return-id      = 'ZLOG'.
+                    lw_return-number  = '000'.
+                    lw_return-message = 'Rate is not maintained, contact PNC team'.
+                    APPEND lw_return TO et_return.
+                    CLEAR:lw_return.
+                  ELSE.
+*********************************************
+                    ">>>>CURSOR:ADDED BEGIN (DOI Spot Rate - REQ 8) - Call spot vendor mail FM before BAPI
+                    "  If lv_flag = 'X' (spot vendor scenario), send reassignment mail notification
+                    IF lv_flag = 'X'.
+                      CALL FUNCTION 'ZSCM_REASSIGN_MAIL_SEND'
+                        EXPORTING
+                          i_shipno  = i_shipno
+                          it_mailid = lt_mail_id
+                          im_tdlnr  = lw_vttk-tdlnr
+                          im_tdlnr1 = i_lifnr
+                          im_signi  = lw_vttk-signi.
+                    ENDIF.
+                    ">>>>CURSOR:ADDED END (DOI Spot Rate - REQ 8)
+
+                    DATA:lv_lifnr   TYPE tdlnr,
+                         gw_header  TYPE bapishipmentheader,
+                         gw_headerx TYPE bapishipmentheaderaction,
+                         lt_retrn     TYPE TABLE OF bapiret2,
+                         lw_retrn     TYPE bapiret2.
+
+                    lv_lifnr = i_lifnr.
+                    IF lv_lifnr IS INITIAL.
+                      gw_header-service_agent_id  = lv_lifnr.
+                      gw_headerx-service_agent_id = 'D'.
+                    ELSE.
+                      CALL FUNCTION 'CONVERSION_EXIT_ALPHA_INPUT'
+                        EXPORTING
+                          input  = lv_lifnr
+                        IMPORTING
+                          output = lv_lifnr.
+                      gw_header-service_agent_id  = lv_lifnr.
+                      gw_header-shipment_num = i_shipno.
+                      gw_headerx-service_agent_id = 'C'.
+                    ENDIF.
+                    CALL FUNCTION 'BAPI_SHIPMENT_CHANGE'
+                      EXPORTING
+                        headerdata       = gw_header
+                        headerdataaction = gw_headerx
+                      TABLES
+                        return           = lt_retrn[].
+                    READ TABLE lt_retrn INTO lw_retrn
+                    WITH KEY type = 'E'.
+                    IF sy-subrc NE 0.
+                      UPDATE yttstx0001 SET transptrcd = i_lifnr
+                      WHERE area = i_area AND report_no = i_report_no.
+                      IF sy-subrc = 0.
+                        UPDATE zlog_taa SET carrier = i_lifnr
+                      WHERE shnumber = i_shipno AND vbtyp = '8'.
+                        IF sy-subrc = 0.
+*---------------------------------------------------------------------*
+* Fetch existing records
+*---------------------------------------------------------------------*
+                          IF I_SHIPNO IS NOT INITIAL.
+                            SELECT mandt
+                            tknum
+                            counter
+                            FROM zscm_shp_ch_logs CLIENT SPECIFIED
+                            INTO TABLE lt_zscm_shp_ch_logs
+                            WHERE mandt = sy-mandt
+                            AND   tknum = I_SHIPNO.
+                            IF sy-subrc = 0.
+                              " Sort descending to get highest counter first
+                              SORT lt_zscm_shp_ch_logs BY counter DESCENDING.
+                              " Read first record (highest counter)
+                              READ TABLE lt_zscm_shp_ch_logs INTO lw_zscm_shp_ch_logs INDEX 1.
+
+                              IF sy-subrc = 0.
+                                lv_counter = lw_zscm_shp_ch_logs-counter + 1.
+                              ELSE.
+                                lv_counter = 1.
+                              ENDIF.
+                            ELSE.
+                              " No records exist
+                              lv_counter = 1.
+                            ENDIF.
+*---------------------------------------------------------------------*
+* Prepare insert
+*---------------------------------------------------------------------*
+                            CLEAR lw_zscm_shp_ch_logs_insert.
+                            lw_zscm_shp_ch_logs_insert-mandt            = sy-mandt.
+                            lw_zscm_shp_ch_logs_insert-tknum            = i_shipno.
+                            lw_zscm_shp_ch_logs_insert-counter          = lv_counter.
+                            lw_zscm_shp_ch_logs_insert-old_vendor       = lw_vttk-tdlnr.
+                            lw_zscm_shp_ch_logs_insert-new_vendor       = i_lifnr.
+                            lw_zscm_shp_ch_logs_insert-res_code         = i_res_code.
+                            lw_zscm_shp_ch_logs_insert-created_by       = sy-uname.
+                            lw_zscm_shp_ch_logs_insert-created_date     = sy-datum.
+                            lw_zscm_shp_ch_logs_insert-created_time     = sy-uzeit.
+                            lw_zscm_shp_ch_logs_insert-tcode            = 'ZLOG_REASSIGN'.
+*---------------------------------------------------------------------*
+* Insert
+*---------------------------------------------------------------------*
+                            INSERT zscm_shp_ch_logs FROM lw_zscm_shp_ch_logs_insert.
+                          ENDIF.
+
+                          CALL FUNCTION 'BAPI_TRANSACTION_COMMIT'
+                            EXPORTING
+                              wait = 'X'.
+                        ELSE.
+                          CALL FUNCTION 'BAPI_TRANSACTION_ROLLBACK'.
+                        ENDIF.
+                      ELSE.
+                        CALL FUNCTION 'BAPI_TRANSACTION_ROLLBACK'.
+                      ENDIF.
+                    ELSE.
+                      CALL FUNCTION 'BAPI_TRANSACTION_ROLLBACK'.
+                    ENDIF.
+*************************************************
+                  ENDIF.
+                ENDIF."READ gc_rate_validate
+              ENDIF."READ lt_lips
+            ENDIF."READ lt_vttp
+          ENDIF."READ lt_tzone AND land1 = IN
+        ENDIF."READ lt_tvrab
+      ENDIF."READ gc_validate_shtyp
+    ENDIF."READ lt_vttk
+  ENDIF.
+
+ENDFUNCTION.
